@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# hiztesti — Linux için Ookla Speedtest CLI sarmalayıcısı
+# https://github.com/ulas/hiztesti
+#
+#   hiztesti                 canlı ilerlemeli terminal testi
+#   hiztesti -s <ID>         belirli sunucuyla test
+#   hiztesti --json [-s ID]  panel/API için tek satır JSON
+#   hiztesti --list [--json] yakındaki sunucular
+#   hiztesti --setup         Ookla ikilisini (yeniden) indir (root)
+#   hiztesti --version | --help
+#
+# Çıkış kodları: 0 başarılı · 1 test başarısız · 2 hatalı kullanım
+#                3 başka test sürüyor · 4 Ookla ikilisi yok/indirilemedi
+#
+# OpenWrt sürümüyle (ucode) aynı seçenekleri, aynı JSON alanlarını ve
+# aynı çıkış kodlarını kullanır. Python 3.6+ yeterlidir; ek modül gerekmez.
+
+import json
+import os
+import platform
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+
+HIZTESTI_VERSION = "2.1.0"
+CONF = "/etc/hiztesti.conf"
+LIB_DIR = "/usr/local/lib/hiztesti"
+LOCK_DIR = os.path.join(tempfile.gettempdir(), "hiztesti.lock")
+
+cfg = {"OOKLA_VER": "1.2.0", "SPEEDTEST_BIN": LIB_DIR + "/speedtest"}
+if os.path.isfile(CONF):
+    try:
+        with open(CONF, encoding="utf-8") as f:
+            for ln in f:
+                ln = ln.strip()
+                if ln and not ln.startswith("#") and "=" in ln:
+                    k, v = ln.split("=", 1)
+                    cfg[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+
+OOKLA_VER = cfg["OOKLA_VER"]
+SPEEDTEST_BIN = cfg["SPEEDTEST_BIN"]
+ST = ["--accept-license", "--accept-gdpr"]
+
+# Palet: #08D9D6 turkuaz · #FF2E63 pembe · #EAEAEA gri · #252A34 koyu
+RST = "\x1b[0m"
+OW = "\x1b[1;38;2;234;234;234m"
+GR = "\x1b[38;2;158;158;158m"
+TRK = "\x1b[38;2;37;42;52m"
+SAGE = "\x1b[1;38;2;8;217;214m"
+PINK = "\x1b[1;38;2;255;46;99m"
+URL = "\x1b[4;38;2;234;234;234m"
+
+
+def fg(c):
+    return "\x1b[1;38;2;%d;%d;%dm" % tuple(c)
+
+
+def mix(a, b, t):
+    return [int(a[i] + (b[i] - a[i]) * t) for i in range(3)]
+
+
+USAGE = """Kullanım: hiztesti [seçenekler]
+
+  (seçeneksiz)        En yakın sunucuyla canlı ilerlemeli test
+  -s, --server <ID>   Belirli sunucuyla test (ID: hiztesti --list)
+  -j, --json          Sonucu tek satır JSON olarak yaz (panel / API)
+  -l, --list          Yakındaki sunucuları listele (--json ile JSON)
+      --setup         Ookla Speedtest CLI ikilisini indir / yeniden kur (root)
+  -v, --version       Sürüm bilgisi
+  -h, --help          Bu yardım
+
+Çıkış kodları: 0 başarılı, 1 test başarısız, 2 hatalı kullanım,
+               3 başka test sürüyor, 4 Ookla ikilisi yok / indirilemedi
+"""
+
+MODE = "text"
+ACTION = "test"
+SERVER_ID = ""
+
+args = sys.argv[1:]
+while args:
+    a = args.pop(0)
+    if a in ("-j", "--json"):
+        MODE = "json"
+    elif a in ("-l", "--list"):
+        ACTION = "list"
+    elif a in ("-s", "--server"):
+        v = args.pop(0) if args else ""
+        if not v.isdigit():
+            sys.stderr.write("hiztesti: -s için sayısal sunucu ID gerekli (hiztesti --list)\n")
+            sys.exit(2)
+        SERVER_ID = v
+    elif a == "--setup":
+        ACTION = "setup"
+    elif a in ("-v", "--version"):
+        ACTION = "version"
+    elif a in ("-h", "--help"):
+        sys.stdout.write(USAGE)
+        sys.exit(0)
+    else:
+        sys.stderr.write("hiztesti: bilinmeyen seçenek: %s\n" % a)
+        sys.stderr.write(USAGE)
+        sys.exit(2)
+
+
+def fail(code, msg):
+    """JSON modunda hata da JSON olarak yazılır (panel her zaman ayrıştırabilsin)."""
+    if MODE == "json":
+        print(json.dumps({"ok": False, "error": msg, "code": code}, ensure_ascii=False, separators=(",", ":")))
+    else:
+        sys.stderr.write("%s✖ HATA:%s %s\n" % (PINK, RST, msg))
+    sys.exit(code)
+
+
+def info(msg):
+    if MODE != "json":
+        sys.stderr.write("%s    %s%s\n" % (GR, msg, RST))
+
+
+# ---------------------------------------------------------------------------
+# Mimari: 32-bit ARM'de armhf yalnız VFPv3/VFPv4 olan çekirdeklerde, aksi armel
+# ---------------------------------------------------------------------------
+def ookla_arch():
+    m = platform.machine().lower()
+    if m in ("aarch64", "arm64"):
+        return "aarch64"
+    if m in ("x86_64", "amd64"):
+        return "x86_64"
+    if m in ("i386", "i486", "i586", "i686", "x86"):
+        return "i386"
+    if m.startswith("armv7") or m == "armv8l":
+        try:
+            with open("/proc/cpuinfo") as f:
+                for ln in f:
+                    if ln.lower().startswith("features") and ("vfpv3" in ln or "vfpv4" in ln):
+                        return "armhf"
+        except OSError:
+            pass
+        return "armel"
+    if m.startswith("arm"):
+        return "armel"
+    if m.startswith(("mips", "ppc", "powerpc", "riscv", "loongarch", "s390", "sparc")):
+        fail(4, "Bu işlemci (%s) için Ookla Speedtest CLI yayınlanmıyor; hiztesti bu cihazda çalışamaz. "
+                "Desteklenenler: aarch64, x86_64, i386, armhf, armel" % m)
+    fail(4, "Tanınmayan işlemci mimarisi: %s" % m)
+
+
+def download(url, dest):
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "hiztesti/" + HIZTESTI_VERSION})
+        with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
+            shutil.copyfileobj(r, f)
+        return True
+    except Exception:
+        pass
+    for cmd in (["curl", "-fsSL", "-o", dest, url], ["wget", "-q", "-O", dest, url]):
+        if shutil.which(cmd[0]) and subprocess.call(cmd, stderr=subprocess.DEVNULL) == 0:
+            return True
+    return False
+
+
+def setup_bin():
+    if os.geteuid() != 0:
+        fail(4, "--setup root yetkisi ister (sudo hiztesti --setup)")
+    arch = ookla_arch()
+    url = "https://install.speedtest.net/app/cli/ookla-speedtest-%s-linux-%s.tgz" % (OOKLA_VER, arch)
+    tmp = tempfile.mkdtemp(prefix="hiztesti-setup.")
+    try:
+        info("Ookla Speedtest CLI %s (%s) indiriliyor…" % (OOKLA_VER, arch))
+        tgz = os.path.join(tmp, "st.tgz")
+        if not download(url, tgz):
+            fail(4, "İndirilemedi: %s (internet bağlantısını ve ca-certificates paketini kontrol edin)" % url)
+        try:
+            with tarfile.open(tgz, "r:gz") as t:
+                m = t.getmember("speedtest")
+                if not m.isfile():
+                    raise ValueError
+                src = t.extractfile(m)
+                os.makedirs(LIB_DIR, exist_ok=True)
+                part = os.path.join(LIB_DIR, ".speedtest.new")
+                with open(part, "wb") as out:
+                    shutil.copyfileobj(src, out)
+                os.chmod(part, 0o755)
+                os.replace(part, LIB_DIR + "/speedtest")
+        except (KeyError, ValueError, tarfile.TarError, OSError):
+            fail(4, "İndirilen arşiv bozuk: %s" % url)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    with open(CONF, "w", encoding="utf-8") as f:
+        f.write('# hiztesti yapılandırması — hiztesti --setup tarafından yazıldı\n'
+                'OOKLA_VER="%s"\nSPEEDTEST_BIN="%s/speedtest"\n' % (OOKLA_VER, LIB_DIR))
+    # Lisans / GDPR onayını bir kez kaydet (ağ gerekmez)
+    subprocess.call([LIB_DIR + "/speedtest"] + ST + ["--version"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    info("Kuruldu: %s/speedtest" % LIB_DIR)
+
+
+# ---------------------------------------------------------------------------
+# Kilit: aynı anda tek test
+# ---------------------------------------------------------------------------
+def take_lock():
+    try:
+        os.mkdir(LOCK_DIR)
+    except FileExistsError:
+        try:
+            with open(os.path.join(LOCK_DIR, "pid")) as f:
+                pid = int(f.read().strip())
+            os.kill(pid, 0)
+            fail(3, "Başka bir hız testi sürüyor (PID %d)" % pid)
+        except PermissionError:
+            fail(3, "Başka bir hız testi sürüyor (başka kullanıcı)")
+        except (OSError, ValueError):
+            shutil.rmtree(LOCK_DIR, ignore_errors=True)  # sahipsiz kilit
+            try:
+                os.mkdir(LOCK_DIR)
+            except OSError:
+                fail(3, "Kilit alınamadı: %s" % LOCK_DIR)
+    with open(os.path.join(LOCK_DIR, "pid"), "w") as f:
+        f.write(str(os.getpid()))
+
+
+def release_lock():
+    shutil.rmtree(LOCK_DIR, ignore_errors=True)
+
+
+def run_speedtest(extra):
+    """speedtest'i çalıştırır; (JSON satırları üreteci, süreç) döner. stderr de okunur (hata logları)."""
+    cmd = [SPEEDTEST_BIN] + ST + extra
+    if SERVER_ID and "-L" not in extra:
+        cmd.append("--server-id=" + SERVER_ID)
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def lines():
+        for raw in p.stdout:
+            ln = raw.decode("utf-8", "replace").strip()
+            if not ln.startswith("{"):
+                continue
+            try:
+                yield json.loads(ln)
+            except ValueError:
+                continue
+    return lines(), p
+
+
+def mbps(b):
+    return round((b or 0) * 8 / 1000000.0, 2)
+
+
+# ---------------------------------------------------------------------------
+if ACTION == "version":
+    print("hiztesti %s (Linux)" % HIZTESTI_VERSION)
+    if os.access(SPEEDTEST_BIN, os.X_OK):
+        out = subprocess.run([SPEEDTEST_BIN] + ST + ["--version"], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL).stdout.decode("utf-8", "replace")
+        print(out.splitlines()[0] if out else "Speedtest by Ookla")
+        print("İkili: %s" % SPEEDTEST_BIN)
+    else:
+        print("Ookla ikilisi kurulu değil (sudo hiztesti --setup)")
+    sys.exit(0)
+
+if ACTION == "setup":
+    MODE = "text"
+    setup_bin()
+    sys.exit(0)
+
+if not os.access(SPEEDTEST_BIN, os.X_OK):
+    fail(4, "Ookla ikilisi bulunamadı: %s — kurmak için: sudo hiztesti --setup" % SPEEDTEST_BIN)
+
+# ---------------------------------------------------------------------------
+# Sunucu listesi
+# ---------------------------------------------------------------------------
+if ACTION == "list":
+    it, p = run_speedtest(["-L", "-f", "json"])
+    servers, err = None, None
+    for d in it:
+        if d.get("type") == "serverList":
+            servers = d.get("servers")
+        elif d.get("type") == "log" and d.get("level") == "error":
+            err = d.get("message")
+    p.wait()
+    if not servers:
+        if MODE == "json":
+            print(json.dumps({"ok": False, "error": err or "Sunucu listesi alınamadı", "code": 1}, ensure_ascii=False, separators=(",", ":")))
+        else:
+            sys.stderr.write("%s✖ HATA:%s %s\n" % (PINK, RST, err or "Sunucu listesi alınamadı"))
+        sys.exit(1)
+    if MODE == "json":
+        out = [{k: s.get(k) for k in ("id", "name", "location", "country", "host")} for s in servers]
+        print(json.dumps({"ok": True, "servers": out}, ensure_ascii=False, separators=(",", ":")))
+        sys.exit(0)
+    print("\n%s  %-7s  %-34s  %s%s" % (SAGE, "ID", "SAĞLAYICI", "KONUM", RST))
+    print("%s  ───────  ──────────────────────────────────  ─────────────────────────%s" % (GR, RST))
+    for s in servers:
+        print("  %s%-7d%s  %s%-34s%s  %s%s, %s%s" % (PINK, s.get("id", 0), RST, OW, (s.get("name") or "")[:34], RST,
+                                                    GR, s.get("location", ""), s.get("country", ""), RST))
+    print("\n%s  Belirli sunucuyla test:%s hiztesti -s <ID>\n" % (GR, RST))
+    sys.exit(0)
+
+take_lock()
+child = [None]
+
+
+def on_signal(signum, frame):
+    if child[0] and child[0].poll() is None:
+        child[0].terminate()
+    release_lock()
+    if MODE == "text":
+        sys.stdout.write("\x1b[0m\x1b[?25h\n")
+        sys.stdout.flush()
+    os._exit(130)
+
+
+signal.signal(signal.SIGINT, on_signal)
+signal.signal(signal.SIGTERM, on_signal)
+
+try:
+    # -----------------------------------------------------------------------
+    # JSON (panel / API)
+    # -----------------------------------------------------------------------
+    if MODE == "json":
+        it, p = run_speedtest(["-f", "json"])
+        child[0] = p
+        res, err = None, None
+        for d in it:
+            if d.get("type") == "result" or (d.get("download") and d.get("upload") and d.get("ping")):
+                res = d
+            elif d.get("type") == "log" and d.get("level") == "error":
+                err = d.get("message")
+        rc = p.wait()
+        if not res or not res.get("download") or not res.get("upload"):
+            print(json.dumps({"ok": False, "error": err or "Test tamamlanamadı (speedtest çıkış kodu %d)" % rc,
+                              "code": 1}, ensure_ascii=False, separators=(",", ":")))
+            sys.exit(1)
+        srv = res.get("server") or {}
+        print(json.dumps({
+            "ok": True,
+            "ping_ms": round(res["ping"].get("latency", 0), 2),
+            "jitter_ms": round(res["ping"].get("jitter", 0), 2),
+            "download_mbps": mbps(res["download"].get("bandwidth")),
+            "upload_mbps": mbps(res["upload"].get("bandwidth")),
+            "packet_loss": round(res["packetLoss"], 2) if res.get("packetLoss") is not None else None,
+            "server": "%s - %s" % (srv.get("name"), srv.get("location")),
+            "server_id": srv.get("id"),
+            "isp": res.get("isp"),
+            "url": (res.get("result") or {}).get("url"),
+            "timestamp": res.get("timestamp"),
+        }, ensure_ascii=False, separators=(",", ":")))
+        sys.exit(0)
+
+    # -----------------------------------------------------------------------
+    # Terminal: Linux yazı bannerı + canlı ilerleme
+    # -----------------------------------------------------------------------
+    BANNER = [
+        r" _     _",
+        r"| |   (_)_ __  _   ___  __",
+        r"| |   | | '_ \| | | \ \/ /",
+        r"| |___| | | | | |_| |>  <",
+        "|_____|_|_| |_|\\__,_/_/\\_\\",
+    ]
+    PH = {
+        "ping":     {"name": "PING", "icon": "◷", "lo": [150, 150, 150], "hi": [234, 234, 234]},  # gri #EAEAEA
+        "download": {"name": "İNDİRME", "icon": "↓", "lo": [4, 130, 128], "hi": [8, 217, 214]},  # turkuaz #08D9D6
+        "upload":   {"name": "YÜKLEME", "icon": "↑", "lo": [153, 28, 59], "hi": [255, 46, 99]},  # pembe #FF2E63
+    }
+    SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    tick = [0]
+    w = sys.stdout.write
+
+    def bar(pct, ph, head):
+        width, filled, s = 26, int(pct * 26 / 100), ""
+        for k in range(width):
+            if k < filled:
+                s += fg(mix(ph["lo"], ph["hi"], k / (filled - 1) if filled > 1 else 1)) + "█"
+            elif k == filled:
+                s += OW + head
+            else:
+                s += TRK + "░"
+        return GR + "[" + s + GR + "]" + RST
+
+    def value(key, d):
+        if key == "ping":
+            return "%7.2f ms" % (d["ping"].get("latency") or 0)
+        return "%7.2f Mbps" % ((d[key].get("bandwidth") or 0) * 8 / 1000000.0)
+
+    def row(key, d):
+        ph = PH[key]
+        pct = int((d[key].get("progress") or 0) * 100)
+        w("\r\x1b[2K  %s%s%s %s%s %-8s%s %s %s%3d%%%s  %s%s%s" % (
+            fg(ph["hi"]), SPIN[tick[0] % len(SPIN)], RST, fg(ph["hi"]), ph["icon"], ph["name"], RST,
+            bar(pct, ph, "▓" if tick[0] % 2 else "▒"), OW, pct, RST, fg(ph["hi"]), value(key, d), RST))
+        sys.stdout.flush()
+        tick[0] += 1
+
+    def done(key, d):
+        ph = PH[key]
+        w("\r\x1b[2K  %s✔%s %s%s %-8s%s %s %s100%%%s  %s%s%s\n" % (
+            SAGE, RST, fg(ph["hi"]), ph["icon"], ph["name"], RST, bar(100, ph, ""), OW, RST, fg(ph["hi"]), value(key, d), RST))
+
+    n = len(BANNER)
+    w("\x1b[?25l\n")  # imleci gizle
+    for i, ln in enumerate(BANNER):
+        w("  " + fg(mix([8, 217, 214], [5, 133, 131], i / (n - 1))) + ln + RST + "\n")
+    w("\n  %sLINUX HIZ TESTİ%s\n\n" % (OW, RST))
+    sys.stdout.flush()
+
+    it, p = run_speedtest(["-f", "jsonl", "--progress=yes"])
+    child[0] = p
+    res, err, cur, last = None, None, None, None
+    for d in it:
+        t = d.get("type")
+        if t == "testStart":
+            s = d.get("server") or {}
+            w("  %sSUNUCU   %s %s%s — %s%s %s(ID %s)%s\n" % (GR, RST, OW, s.get("name"), s.get("location"), RST, GR, s.get("id"), RST))
+            w("  %sSAĞLAYICI%s %s%s%s\n\n" % (GR, RST, OW, d.get("isp"), RST))
+            sys.stdout.flush()
+        elif t in ("ping", "download", "upload"):
+            if cur and cur != t:
+                done(cur, last)
+            cur, last = t, d
+            row(t, d)
+        elif t == "result":
+            if cur:
+                done(cur, last)
+            cur, res = None, d
+        elif t == "log" and d.get("level") == "error":
+            err = d.get("message")
+    rc = p.wait()
+
+    if not res:
+        w("\r\x1b[2K\x1b[?25h")
+        sys.stdout.flush()
+        sys.stderr.write("\n  %s✖ HATA:%s %s%s%s\n\n" % (PINK, RST, OW, err or "Test tamamlanamadı (speedtest çıkış kodu %d)" % rc, RST))
+        sys.exit(1)
+
+    dl = res["download"]["bandwidth"] * 8 / 1000000.0
+    ul = res["upload"]["bandwidth"] * 8 / 1000000.0
+    D, U, P = fg(PH["download"]["hi"]), fg(PH["upload"]["hi"]), fg(PH["ping"]["hi"])
+    w("\n  %s━━━ %sSONUÇ%s ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n" % (SAGE, OW, SAGE, RST))
+    w("\n  %s↓ İNDİRME %s  %s%9.2f%s %sMbps%s   %sgecikme %.1f ms%s\n" % (OW, RST, D, dl, RST, D, RST, GR, res["download"].get("latency", {}).get("iqm", 0), RST))
+    w("  %s↑ YÜKLEME %s  %s%9.2f%s %sMbps%s   %sgecikme %.1f ms%s\n" % (OW, RST, U, ul, RST, U, RST, GR, res["upload"].get("latency", {}).get("iqm", 0), RST))
+    w("  %s◷ PING    %s  %s%9.2f%s %sms%s     %sjitter %.2f ms · kayıp %.1f%%%s\n\n" % (
+        OW, RST, P, res["ping"]["latency"], RST, P, RST, GR, res["ping"].get("jitter", 0), res.get("packetLoss") or 0, RST))
+    url = (res.get("result") or {}).get("url")
+    if url:
+        w("  %s⇢ SONUÇ  %s  %s%s%s\n\n" % (GR, RST, URL, url, RST))
+    w("\x1b[?25h")  # imleci geri getir
+    sys.stdout.flush()
+finally:
+    release_lock()
+    if MODE == "text":
+        sys.stdout.write("\x1b[?25h")
+        sys.stdout.flush()

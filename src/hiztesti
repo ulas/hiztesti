@@ -1,0 +1,422 @@
+#!/bin/sh
+# hiztesti — OpenWrt için Ookla Speedtest CLI sarmalayıcısı
+# https://github.com/ulas/hiztesti
+#
+#   hiztesti                 canlı ilerlemeli terminal testi
+#   hiztesti -s <ID>         belirli sunucuyla test
+#   hiztesti --json [-s ID]  panel/API için tek satır JSON
+#   hiztesti --list [--json] yakındaki sunucular
+#   hiztesti --setup [--ram] Ookla ikilisini (yeniden) indir
+#   hiztesti --version | --help
+#
+# Çıkış kodları: 0 başarılı · 1 test başarısız · 2 hatalı kullanım
+#                3 başka test sürüyor · 4 Ookla ikilisi yok/indirilemedi
+
+HIZTESTI_VERSION="2.1.1"
+CONF="/etc/hiztesti.conf"
+
+# Varsayılanlar (/etc/hiztesti.conf bunları ezer)
+OOKLA_VER="1.2.0"
+SPEEDTEST_BIN="/usr/bin/speedtest"
+INSTALL_MODE="flash"            # flash | ram
+RAM_DIR="/tmp/hiztesti"
+LOCK_DIR="/tmp/hiztesti.lock"
+
+[ -f "$CONF" ] && . "$CONF"
+
+MODE="text"
+SERVER_ID=""
+ACTION="test"
+FORCE_RAM="${HIZTESTI_RAM:-0}"
+
+usage() {
+	cat <<'EOF'
+Kullanım: hiztesti [seçenekler]
+
+  (seçeneksiz)        En yakın sunucuyla canlı ilerlemeli test
+  -s, --server <ID>   Belirli sunucuyla test (ID: hiztesti --list)
+  -j, --json          Sonucu tek satır JSON olarak yaz (panel / API)
+  -l, --list          Yakındaki sunucuları listele (--json ile JSON)
+      --setup         Ookla Speedtest CLI ikilisini indir / yeniden kur
+      --ram           --setup ile: ikiliyi flash yerine RAM'e (/tmp) kur
+  -v, --version       Sürüm bilgisi
+  -h, --help          Bu yardım
+
+Çıkış kodları: 0 başarılı, 1 test başarısız, 2 hatalı kullanım,
+               3 başka test sürüyor, 4 Ookla ikilisi yok / indirilemedi
+EOF
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-j|--json)    MODE="json"; shift ;;
+		-l|--list)    ACTION="list"; shift ;;
+		-s|--server)
+			case "${2:-}" in
+				''|*[!0-9]*) echo "hiztesti: -s için sayısal sunucu ID gerekli (hiztesti --list)" >&2; exit 2 ;;
+			esac
+			SERVER_ID="$2"; shift 2 ;;
+		--setup)      ACTION="setup"; shift ;;
+		--ram)        FORCE_RAM=1; shift ;;
+		-v|--version) ACTION="version"; shift ;;
+		-h|--help)    usage; exit 0 ;;
+		*) echo "hiztesti: bilinmeyen seçenek: $1" >&2; usage >&2; exit 2 ;;
+	esac
+done
+
+# JSON modunda hata da JSON olarak yazılır (panel her zaman ayrıştırabilsin)
+fail() { # $1 kod  $2 mesaj
+	if [ "$MODE" = json ]; then
+		msg=$(printf '%s' "$2" | sed 's/\\/\\\\/g; s/"/\\"/g')
+		printf '{"ok":false,"error":"%s","code":%d}\n' "$msg" "$1"
+	else
+		printf '\033[1;38;2;255;46;99m✖ HATA:\033[0m %s\n' "$2" >&2
+	fi
+	exit "$1"
+}
+
+info() { [ "$MODE" = json ] || printf '\033[38;2;158;158;158m    %s\033[0m\n' "$*" >&2; }
+
+# ---------------------------------------------------------------------------
+# İndirme: OpenWrt'de varsayılan uclient-fetch (wget), yoksa curl
+# ---------------------------------------------------------------------------
+fetch() { # $1 url  $2 çıktı
+	if command -v uclient-fetch >/dev/null 2>&1; then
+		uclient-fetch -q -O "$2" "$1" 2>/dev/null && return 0
+	fi
+	if command -v wget >/dev/null 2>&1; then
+		wget -q -O "$2" "$1" 2>/dev/null && return 0
+	fi
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL "$1" -o "$2" && return 0
+	fi
+	return 1
+}
+
+# Ookla mimarisi: önce OpenWrt paket mimarisi (DISTRIB_ARCH), yoksa uname -m.
+# 32-bit ARM'de armhf yalnız VFPv3/VFPv4 olan çekirdeklerde; diğerlerine armel.
+# Dönüş: 0 bulundu · 2 bilinen ama Ookla'nın desteklemediği çip · 1 tanınmadı
+ookla_arch() {
+	da=""
+	[ -f /etc/openwrt_release ] && da=$(. /etc/openwrt_release 2>/dev/null; echo "${DISTRIB_ARCH:-}")
+	m=$(uname -m)
+	case "$da" in
+		aarch64*)                     echo aarch64; return 0 ;;
+		x86_64*)                      echo x86_64;  return 0 ;;
+		i386*|i486*|i586*|i686*)      echo i386;    return 0 ;;
+		arm_*vfpv3*|arm_*vfpv4*|arm_*neon*) echo armhf; return 0 ;;
+		arm_*)                        echo armel;   return 0 ;;
+		mips*|powerpc*|riscv*|loongarch*|arc_*) return 2 ;;
+	esac
+	case "$m" in
+		aarch64|arm64)                echo aarch64 ;;
+		x86_64|amd64)                 echo x86_64 ;;
+		i386|i486|i586|i686)          echo i386 ;;
+		armv7*|armv8l)
+			if grep -i '^features' /proc/cpuinfo 2>/dev/null | grep -qE 'vfpv3|vfpv4'; then echo armhf; else echo armel; fi ;;
+		armv6*|armv5*|armv4*|arm*)    echo armel ;;
+		mips*|ppc*|powerpc*|riscv*|loongarch*|sparc*|s390*) return 2 ;;
+		*) return 1 ;;
+	esac
+}
+
+arch_or_fail() {
+	arch=$(ookla_arch); rc=$?
+	[ $rc -eq 0 ] && return 0
+	chip=$(uname -m)
+	[ -f /etc/openwrt_release ] && chip=$(. /etc/openwrt_release 2>/dev/null; echo "${DISTRIB_ARCH:-$chip}")
+	[ $rc -eq 2 ] && fail 4 "Bu işlemci ($chip) için Ookla Speedtest CLI yayınlanmıyor; hiztesti bu cihazda çalışamaz. Desteklenenler: aarch64, x86_64, i386, armhf, armel"
+	fail 4 "Tanınmayan işlemci mimarisi: $chip"
+}
+
+free_kb() { # $1 dizin → kullanılabilir KB
+	df -k "$1" 2>/dev/null | awk 'NR==2 { print $4 }'
+}
+
+write_conf() {
+	cat > "$CONF" <<EOF
+# hiztesti yapılandırması — hiztesti --setup tarafından yazıldı
+OOKLA_VER="$OOKLA_VER"
+SPEEDTEST_BIN="$SPEEDTEST_BIN"
+INSTALL_MODE="$INSTALL_MODE"
+EOF
+}
+
+# İkiliyi indirir; flash'ta yer yoksa (veya --ram) RAM'e kurar
+setup_bin() {
+	arch_or_fail
+	url="https://install.speedtest.net/app/cli/ookla-speedtest-${OOKLA_VER}-linux-${arch}.tgz"
+	tmp=$(mktemp -d /tmp/hiztesti-setup.XXXXXX) || fail 4 "/tmp altında geçici dizin oluşturulamadı"
+
+	info "Ookla Speedtest CLI ${OOKLA_VER} (${arch}) indiriliyor…"
+	if ! fetch "$url" "$tmp/st.tgz" || ! tar -xzf "$tmp/st.tgz" -C "$tmp" speedtest 2>/dev/null; then
+		rm -rf "$tmp"
+		fail 4 "İndirilemedi: $url (internet bağlantısı, saat ve libustream-mbedtls paketini kontrol edin)"
+	fi
+
+	need=$(( ($(wc -c < "$tmp/speedtest") + 1023) / 1024 + 256 ))   # +256 KB pay
+	avail=$(free_kb /usr/bin); avail=${avail:-0}
+	# Güncellemede mevcut flash kopyasının yeri de boşalacak
+	[ -f /usr/bin/speedtest ] && avail=$(( avail + ($(wc -c < /usr/bin/speedtest) + 1023) / 1024 ))
+
+	if [ "$FORCE_RAM" = 1 ] || [ "$avail" -lt "$need" ]; then
+		[ "$FORCE_RAM" = 1 ] || info "Flash'ta yer yetersiz (${avail} KB boş, ${need} KB gerekli) → RAM'e kuruluyor (yeniden başlatmada ilk testte tekrar indirilir)"
+		INSTALL_MODE="ram"
+		SPEEDTEST_BIN="$RAM_DIR/speedtest"
+		mkdir -p "$RAM_DIR"
+		[ -f /usr/bin/speedtest ] && [ "$(readlink -f /usr/bin/speedtest)" != "$SPEEDTEST_BIN" ] && rm -f /usr/bin/speedtest
+	else
+		INSTALL_MODE="flash"
+		SPEEDTEST_BIN="/usr/bin/speedtest"
+		rm -rf "$RAM_DIR"
+	fi
+
+	mv "$tmp/speedtest" "$SPEEDTEST_BIN" && chmod 755 "$SPEEDTEST_BIN"
+	rm -rf "$tmp"
+	write_conf
+
+	# Lisans / GDPR onayını bir kez kaydet (ağ gerekmez)
+	"$SPEEDTEST_BIN" --accept-license --accept-gdpr --version >/dev/null 2>&1 || true
+	info "Kuruldu: $SPEEDTEST_BIN (mod: $INSTALL_MODE)"
+}
+
+ensure_bin() {
+	[ -x "$SPEEDTEST_BIN" ] && return 0
+	if [ "$INSTALL_MODE" = ram ]; then
+		info "RAM'deki Ookla ikilisi yok (yeniden başlatma sonrası) — indiriliyor…"
+		FORCE_RAM=1 setup_bin
+	else
+		fail 4 "Ookla ikilisi bulunamadı: $SPEEDTEST_BIN — kurmak için: hiztesti --setup"
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# Kilit: aynı anda tek test (panelden çift tıklama vb.)
+# ---------------------------------------------------------------------------
+take_lock() {
+	if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+		pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+		if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+			fail 3 "Başka bir hız testi sürüyor (PID $pid)"
+		fi
+		rm -rf "$LOCK_DIR"                       # sahipsiz kilit
+		mkdir "$LOCK_DIR" 2>/dev/null || fail 3 "Kilit alınamadı: $LOCK_DIR"
+	fi
+	echo $$ > "$LOCK_DIR/pid"
+	trap 'rm -rf "$LOCK_DIR"; [ "$MODE" = text ] && printf "\033[?25h"' EXIT
+	trap 'rm -rf "$LOCK_DIR"; [ "$MODE" = text ] && printf "\033[0m\033[?25h\n"; exit 130' INT TERM
+}
+
+SERVER_ARG=""
+[ -n "$SERVER_ID" ] && SERVER_ARG="--server-id=$SERVER_ID"
+
+ST="--accept-license --accept-gdpr"
+
+# ---------------------------------------------------------------------------
+case "$ACTION" in
+	version)
+		printf 'hiztesti %s\n' "$HIZTESTI_VERSION"
+		if [ -x "$SPEEDTEST_BIN" ]; then
+			"$SPEEDTEST_BIN" $ST --version 2>/dev/null | head -n 1
+			printf 'İkili: %s (mod: %s)\n' "$SPEEDTEST_BIN" "$INSTALL_MODE"
+		else
+			printf 'Ookla ikilisi kurulu değil (hiztesti --setup)\n'
+		fi
+		exit 0 ;;
+	setup)
+		MODE="text"; setup_bin; exit 0 ;;
+esac
+
+command -v ucode >/dev/null 2>&1 || fail 4 "ucode bulunamadı (apk add ucode / opkg install ucode)"
+
+ensure_bin
+
+# ---------------------------------------------------------------------------
+# Sunucu listesi
+# ---------------------------------------------------------------------------
+if [ "$ACTION" = list ]; then
+	{ "$SPEEDTEST_BIN" $ST -L -f json 2>&1; echo "{\"type\":\"hiztesti_rc\",\"rc\":$?}"; } | HZ_MODE="$MODE" ucode -e '
+		import { stdin } from "fs";
+		let mode = getenv("HZ_MODE"), list = null, err = null, line;
+		while ((line = stdin.read("line")) != null) {
+			line = trim(line);
+			if (substr(line, 0, 1) != "{") continue;
+			let d; try { d = json(line); } catch (e) { continue; }
+			if (d.type == "serverList") list = d.servers;
+			else if (d.type == "log" && d.level == "error") err = d.message;
+		}
+		if (!list) {
+			if (mode == "json") print(sprintf("%J\n", { ok: false, error: err || "Sunucu listesi alınamadı", code: 1 }));
+			else warn("\x1b[1;38;2;255;46;99m✖ HATA:\x1b[0m " + (err || "Sunucu listesi alınamadı") + "\n");
+			exit(1);
+		}
+		if (mode == "json") {
+			let out = [];
+			for (let s in list) push(out, { id: s.id, name: s.name, location: s.location, country: s.country, host: s.host });
+			print(sprintf("%J\n", { ok: true, servers: out }));
+			exit(0);
+		}
+		let SAGE = "\x1b[1;38;2;8;217;214m", OW = "\x1b[1;38;2;234;234;234m", GR = "\x1b[38;2;158;158;158m",
+		    TAN = "\x1b[1;38;2;255;46;99m", RST = "\x1b[0m";
+		// "SAĞLAYICI" elle dolgulu: ucode %-Ns bayta göre dolgular (Ğ iki bayt)
+		printf("\n%s  %-7s  %s  %s%s\n", SAGE, "ID", "SAĞLAYICI" + "                         ", "KONUM", RST);
+		printf("%s  %s%s\n", GR, "───────  ──────────────────────────────────  ─────────────────────────", RST);
+		for (let s in list)
+			printf("  %s%-7d%s  %s%-34s%s  %s%s, %s%s\n", TAN, s.id, RST, OW, substr(s.name, 0, 34), RST, GR, s.location, s.country, RST);
+		printf("\n%s  Belirli sunucuyla test:%s hiztesti -s <ID>\n\n", GR, RST);
+	'
+	exit $?
+fi
+
+take_lock
+
+# ---------------------------------------------------------------------------
+# JSON (panel / API)
+# ---------------------------------------------------------------------------
+if [ "$MODE" = json ]; then
+	{ "$SPEEDTEST_BIN" $ST $SERVER_ARG -f json 2>&1; echo "{\"type\":\"hiztesti_rc\",\"rc\":$?}"; } | ucode -e '
+		import { stdin } from "fs";
+		let res = null, err = null, rc = 0, line;
+		while ((line = stdin.read("line")) != null) {
+			line = trim(line);
+			if (substr(line, 0, 1) != "{") continue;
+			let d; try { d = json(line); } catch (e) { continue; }
+			if (d.type == "result" || (d.download && d.upload && d.ping)) res = d;
+			else if (d.type == "log" && d.level == "error") err = d.message;
+			else if (d.type == "hiztesti_rc") rc = d.rc;
+		}
+		if (!res || !res.download || !res.upload) {
+			print(sprintf("%J\n", { ok: false, error: err || "Test tamamlanamadı (speedtest çıkış kodu " + rc + ")", code: 1 }));
+			exit(1);
+		}
+		let mbps = (b) => +sprintf("%.2f", (b * 8) / 1000000.0);
+		print(sprintf("%J\n", {
+			ok: true,
+			ping_ms: +sprintf("%.2f", res.ping.latency),
+			jitter_ms: +sprintf("%.2f", res.ping.jitter),
+			download_mbps: mbps(res.download.bandwidth),
+			upload_mbps: mbps(res.upload.bandwidth),
+			packet_loss: (res.packetLoss != null) ? +sprintf("%.2f", res.packetLoss) : null,
+			server: res.server.name + " - " + res.server.location,
+			server_id: res.server.id,
+			isp: res.isp,
+			url: res.result ? res.result.url : null,
+			timestamp: res.timestamp
+		}));
+	'
+	exit $?
+fi
+
+# ---------------------------------------------------------------------------
+# Terminal: OpenWrt yazı bannerı + canlı ilerleme (palet: #08D9D6 turkuaz / #FF2E63 pembe / #EAEAEA gri / #252A34 koyu)
+# ---------------------------------------------------------------------------
+{ "$SPEEDTEST_BIN" $ST $SERVER_ARG -f jsonl --progress=yes 2>&1; echo "{\"type\":\"hiztesti_rc\",\"rc\":$?}"; } | ucode -e '
+	import { stdin } from "fs";
+	let BANNER = [
+		"  \x1b[1;38;2;8;217;214m  ___                __        __    _\x1b[0m",
+		"  \x1b[1;38;2;7;200;197m / _ \\ _ __   ___ _ _\\ \\      / / __| |_\x1b[0m",
+		"  \x1b[1;38;2;7;183;181m| | | | \x27_ \\ / _ \\ \x27_ \\ \\ /\\ / / \x27__| __|\x1b[0m",
+		"  \x1b[1;38;2;6;167;164m| |_| | |_) |  __/ | | \\ V  V /| |  | |_\x1b[0m",
+		"  \x1b[1;38;2;6;150;148m \\___/| .__/ \\___|_| |_|\\_/\\_/ |_|   \\__|\x1b[0m",
+		"  \x1b[1;38;2;5;133;131m      |_|\x1b[0m"
+	];
+
+	let RST = "\x1b[0m", B = "\x1b[1m";
+	let fg  = (c) => sprintf("\x1b[1;38;2;%d;%d;%dm", c[0], c[1], c[2]);
+	let mix = (a, b, t) => [ int(a[0] + (b[0] - a[0]) * t), int(a[1] + (b[1] - a[1]) * t), int(a[2] + (b[2] - a[2]) * t) ];
+
+	let OW = "\x1b[1;38;2;234;234;234m";   // #EAEAEA etiket (kalın)
+	let GR = "\x1b[38;2;158;158;158m";     // #9E9E9E ikincil
+	let TRK = "\x1b[38;2;37;42;52m";       // #252A34 boş çubuk
+	let SAGE = "\x1b[1;38;2;8;217;214m";     // #08D9D6 turkuaz (çizgi, ✔)
+
+	// Her aşama: [koyu ton, açık ton] — çubuk koyudan açığa renk geçişi yapar.
+	// Adlar elle dolgulu: ucode %-Ns dolgusunu bayta göre yapar (İ, Ü iki bayt).
+	let PH = {
+		ping:     { name: "PING    ",    icon: "◷", lo: [150, 150, 150], hi: [234, 234, 234], unit: "ms" },   // gri #EAEAEA
+		download: { name: "İNDİRME ", icon: "↓", lo: [4, 130, 128],   hi: [8, 217, 214],   unit: "Mbps" }, // turkuaz #08D9D6
+		upload:   { name: "YÜKLEME ", icon: "↑", lo: [153, 28, 59],   hi: [255, 46, 99],   unit: "Mbps" }  // pembe #FF2E63
+	};
+
+	let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+	let tick = 0, res = null, err = null, rc = 0, line, cur = null, last = null;
+
+	// Eski sürüm çubuğu (█ dolu · ▓ uç · ░ boş), dolu kısım renk geçişli, uç yanıp söner
+	function bar(pct, ph, head) {
+		let width = 26, filled = int((pct * width) / 100), s = "";
+		for (let k = 0; k < width; k++) {
+			if (k < filled) s += fg(mix(ph.lo, ph.hi, filled > 1 ? k / (filled - 1) : 1)) + "█";
+			else if (k == filled) s += OW + head;
+			else s += TRK + "░";
+		}
+		return GR + "[" + s + GR + "]" + RST;
+	}
+
+	function value(key, d) {
+		if (key == "ping") return sprintf("%7.2f ms", d.ping.latency || 0);
+		return sprintf("%7.2f Mbps", ((d[key].bandwidth || 0) * 8) / 1000000.0);
+	}
+
+	function row(key, d) {
+		let ph = PH[key], pct = int((d[key].progress || 0) * 100);
+		printf("\r\x1b[2K  %s%s%s %s%s %s%s %s %s%3d%%%s  %s%s%s",
+			fg(ph.hi), spin[tick % length(spin)], RST, fg(ph.hi), ph.icon, ph.name, RST,
+			bar(pct, ph, (tick % 2) ? "▓" : "▒"), OW, pct, RST, fg(ph.hi), value(key, d), RST);
+		tick++;
+	}
+
+	// Biten aşama ekranda kalır: ✔ + dolu çubuk + son değer
+	function done(key, d) {
+		let ph = PH[key];
+		printf("\r\x1b[2K  %s✔%s %s%s %s%s %s %s100%%%s  %s%s%s\n",
+			SAGE, RST, fg(ph.hi), ph.icon, ph.name, RST, bar(100, ph, ""),
+			OW, RST, fg(ph.hi), value(key, d), RST);
+	}
+
+	printf("\x1b[?25l\n");                                   // imleci gizle
+	for (let l in BANNER) print(l + "\n");
+	printf("\n  %sOPENWRT HIZ TESTİ%s\n\n", OW, RST);
+
+	while ((line = stdin.read("line")) != null) {
+		line = trim(line);
+		if (substr(line, 0, 1) != "{") continue;
+		let d; try { d = json(line); } catch (e) { continue; }
+
+		if (d.type == "testStart") {
+			printf("  %sSUNUCU   %s %s%s — %s%s %s(ID %d)%s\n",
+				GR, RST, OW, d.server.name, d.server.location, RST, GR, d.server.id, RST);
+			printf("  %sSAĞLAYICI%s %s%s%s\n\n", GR, RST, OW, d.isp, RST);
+		} else if (d.type == "ping" || d.type == "download" || d.type == "upload") {
+			if (cur && cur != d.type) done(cur, last);
+			cur = d.type; last = d;
+			row(d.type, d);
+		} else if (d.type == "result") {
+			if (cur) done(cur, last);
+			cur = null;
+			res = d;
+		} else if (d.type == "log" && d.level == "error") {
+			err = d.message;
+		} else if (d.type == "hiztesti_rc") {
+			rc = d.rc;
+		}
+	}
+
+	if (!res) {
+		printf("\r\x1b[2K\x1b[?25h");
+		warn(sprintf("\n  \x1b[1;38;2;255;46;99m✖ HATA:%s %s%s%s\n\n", RST, OW, err || "Test tamamlanamadı (speedtest çıkış kodu " + rc + ")", RST));
+		exit(1);
+	}
+
+	let dl = (res.download.bandwidth * 8) / 1000000.0;
+	let ul = (res.upload.bandwidth * 8) / 1000000.0;
+	let rule = (t) => printf("  %s━━━ %s%s%s ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n", SAGE, OW, t, SAGE, RST);
+
+	print("\n"); rule("SONUÇ");
+	printf("\n  %s↓ İNDİRME %s  %s%9.2f%s %sMbps%s   %sgecikme %.1f ms%s\n", OW, RST, fg(PH.download.hi), dl, RST, fg(PH.download.hi), RST, GR, res.download.latency.iqm, RST);
+	printf("  %s↑ YÜKLEME %s  %s%9.2f%s %sMbps%s   %sgecikme %.1f ms%s\n", OW, RST, fg(PH.upload.hi), ul, RST, fg(PH.upload.hi), RST, GR, res.upload.latency.iqm, RST);
+	printf("  %s◷ PING    %s  %s%9.2f%s %sms%s     %sjitter %.2f ms · kayıp %.1f%%%s\n\n", OW, RST, fg(PH.ping.hi), res.ping.latency, RST, fg(PH.ping.hi), RST, GR, res.ping.jitter, res.packetLoss || 0, RST);
+	if (res.result && res.result.url)
+		printf("  %s⇢ SONUÇ  %s  %s%s%s\n\n", GR, RST, "\x1b[4;38;2;234;234;234m", res.result.url, RST);
+	printf("\x1b[?25h");                                      // imleci geri getir
+'
+exit $?
