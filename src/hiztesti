@@ -212,6 +212,57 @@ SERVER_ARG=""
 
 ST="--accept-license --accept-gdpr"
 
+# Ookla hata mesajlarının Türkçe açıklaması (ucode betiklerinin başına eklenir).
+# Ookla çıkış kodlarının anlamını belgelemiyor; bu yüzden mesajın metnine bakılır.
+# 128+N kodları işletim sisteminin "N sinyaliyle sonlandı" kodlarıdır.
+TR_UC='
+const HZ_TR = [
+	[ /Network is unreachable/i,              "Ağa ulaşılamıyor: internet bağlantısı yok" ],
+	[ /No route to host/i,                    "Hedefe yol yok: yönlendirme ya da ağ sorunu" ],
+	[ /Couldn.t connect to server/i,          "Sunucuya bağlanılamadı" ],
+	[ /Connection refused/i,                  "Bağlantı reddedildi" ],
+	[ /Connection reset/i,                    "Bağlantı karşı taraftan kesildi" ],
+	[ /Could not retrieve or read configuration|ConfigurationError/i, "Ookla yapılandırması alınamadı (speedtest.net sunucularına ulaşılamıyor)" ],
+	[ /Failed to resolve host|Host resolve failed|Could not resolve/i, "Alan adı çözümlenemedi: DNS sorunu" ],
+	[ /Exec format error/i,                   "Program bu işlemciyle uyumsuz (yanlış mimari)" ],
+	[ /Illegal instruction/i,                 "İşlemci bu programı çalıştıramıyor (uyumsuz komut seti)" ],
+	[ /Segmentation fault/i,                  "Program çöktü (bellek erişim hatası)" ],
+	[ /Latency test failed/i,                 "Gecikme (ping) testi başarısız" ],
+	[ /Download test failed/i,                "İndirme testi başarısız" ],
+	[ /Upload test failed/i,                  "Yükleme testi başarısız" ],
+	[ /Cannot open socket/i,                  "Bağlantı (soket) açılamadı" ],
+	[ /Operation now in progress/i,           "bağlantı zamanında kurulamadı" ],
+	[ /Timeout|timed out/i,                   "Zaman aşımı" ],
+	[ /Failed to find a working test server|NoServers|No servers/i, "Çalışan test sunucusu bulunamadı" ],
+	[ /Server ID|server-id|Invalid server/i,  "Seçilen sunucu kullanılamıyor (başka bir ID deneyin: hiztesti --list)" ],
+	[ /Limit reached|Too many requests|rate limit/i, "Çok fazla istek: bir süre sonra tekrar deneyin" ],
+	[ /Permission denied/i,                   "İzin reddedildi" ],
+	[ /No space left/i,                       "Diskte (flash) yer yok" ],
+	[ /License|GDPR/i,                        "Ookla lisans onayı gerekli" ]
+];
+// Ookla çıkış kodları. Ookla kılavuzu yalnız "0 başarılı, hata olursa sıfırdan farklı"
+// der; aşağıdaki değerler gerçek cihazda gözlenen ve 128+sinyal kuralından gelenlerdir.
+const HZ_SIG = {
+	"1": "Genel çalışma hatası: internet bağlantısı, DNS, sunucu yanıtı, geçersiz sunucu ID’si ya da lisans onayı",
+	"2": "Hatalı komut satırı parametresi ya da eksik argüman",
+	"130": "Test kullanıcı tarafından kesildi (Ctrl+C, SIGINT)",
+	"132": "Geçersiz işlemci komutu: ikili bu cihazın işlemcisiyle uyumsuz (SIGILL)",
+	"134": "Program kendini zorla sonlandırdı: yetersiz RAM ya da çalışma zamanı hatası (SIGABRT)",
+	"137": "İşletim sistemi süreci zorla sonlandırdı, çoğunlukla bellek yetmedi (SIGKILL)",
+	"139": "Bellek erişim hatası: bozuk inmiş dosya ya da uyumsuz kütüphane (SIGSEGV)",
+	"143": "Süreç sonlandırıldı: kill komutu ya da yeniden başlatma (SIGTERM)",
+	"173": "Test limiti aşıldı: aynı dış IP’den (ya da CGNAT havuzundan) kısa sürede çok fazla test ya da sunucu listesi isteği. Bir süre bekleyip tekrar deneyin"
+};
+// { text: Türkçe açıklama, detail: Ookla mesajı ya da null, rc }
+function hz_err(msg, rc, fallback) {
+	let m = "" + (msg ?? ""), out = [];
+	for (let t in HZ_TR)
+		if (length(m) && match(m, t[0]) && index(out, t[1]) < 0) push(out, t[1]);
+	let text = ("" + rc) == "173" ? HZ_SIG["173"] : (length(out) ? join("; ", out) : (HZ_SIG["" + rc] ?? fallback));
+	return { text, detail: length(m) ? m : null, rc };
+}
+'
+
 # ---------------------------------------------------------------------------
 case "$ACTION" in
 	version)
@@ -235,19 +286,24 @@ ensure_bin
 # Sunucu listesi
 # ---------------------------------------------------------------------------
 if [ "$ACTION" = list ]; then
-	{ "$SPEEDTEST_BIN" $ST -L -f json 2>&1; echo "{\"type\":\"hiztesti_rc\",\"rc\":$?}"; } | HZ_MODE="$MODE" ucode -e '
+	{ "$SPEEDTEST_BIN" $ST -L -f json 2>&1; echo "{\"type\":\"hiztesti_rc\",\"rc\":$?}"; } | HZ_MODE="$MODE" ucode -e "$TR_UC"'
 		import { stdin } from "fs";
-		let mode = getenv("HZ_MODE"), list = null, err = null, line;
+		let mode = getenv("HZ_MODE"), list = null, err = null, raw = null, rc = 0, line;
 		while ((line = stdin.read("line")) != null) {
 			line = trim(line);
-			if (substr(line, 0, 1) != "{") continue;
+			if (substr(line, 0, 1) != "{") { if (length(line)) raw = line; continue; }
 			let d; try { d = json(line); } catch (e) { continue; }
 			if (d.type == "serverList") list = d.servers;
 			else if (d.type == "log" && d.level == "error") err = d.message;
+			else if (d.type == "hiztesti_rc") rc = d.rc;
 		}
 		if (!list) {
-			if (mode == "json") print(sprintf("%J\n", { ok: false, error: err || "Sunucu listesi alınamadı", code: 1 }));
-			else warn("\x1b[1;38;2;255;46;99m✖ HATA:\x1b[0m " + (err || "Sunucu listesi alınamadı") + "\n");
+			let E = hz_err(err || raw, rc, "Sunucu listesi alınamadı");
+			if (mode == "json") print(sprintf("%J\n", { ok: false, error: E.text, detail: E.detail, exit_code: rc, code: 1 }));
+			else {
+				warn("\x1b[1;38;2;255;46;99m✖ HATA:\x1b[0m " + E.text + "\n");
+				warn("\x1b[38;2;158;158;158m  Ookla çıkış kodu " + rc + (E.detail ? " · " + E.detail : "") + "\x1b[0m\n");
+			}
 			exit(1);
 		}
 		if (mode == "json") {
@@ -274,19 +330,20 @@ take_lock
 # JSON (panel / API)
 # ---------------------------------------------------------------------------
 if [ "$MODE" = json ]; then
-	{ "$SPEEDTEST_BIN" $ST $SERVER_ARG -f json 2>&1; echo "{\"type\":\"hiztesti_rc\",\"rc\":$?}"; } | ucode -e '
+	{ "$SPEEDTEST_BIN" $ST $SERVER_ARG -f json 2>&1; echo "{\"type\":\"hiztesti_rc\",\"rc\":$?}"; } | ucode -e "$TR_UC"'
 		import { stdin } from "fs";
-		let res = null, err = null, rc = 0, line;
+		let res = null, err = null, raw = null, rc = 0, line;
 		while ((line = stdin.read("line")) != null) {
 			line = trim(line);
-			if (substr(line, 0, 1) != "{") continue;
+			if (substr(line, 0, 1) != "{") { if (length(line)) raw = line; continue; }
 			let d; try { d = json(line); } catch (e) { continue; }
 			if (d.type == "result" || (d.download && d.upload && d.ping)) res = d;
 			else if (d.type == "log" && d.level == "error") err = d.message;
 			else if (d.type == "hiztesti_rc") rc = d.rc;
 		}
 		if (!res || !res.download || !res.upload) {
-			print(sprintf("%J\n", { ok: false, error: err || "Test tamamlanamadı (speedtest çıkış kodu " + rc + ")", code: 1 }));
+			let E = hz_err(err || raw, rc, "Test tamamlanamadı");
+			print(sprintf("%J\n", { ok: false, error: E.text, detail: E.detail, exit_code: rc, code: 1 }));
 			exit(1);
 		}
 		let mbps = (b) => +sprintf("%.2f", (b * 8) / 1000000.0);
@@ -310,7 +367,7 @@ fi
 # ---------------------------------------------------------------------------
 # Terminal: OpenWrt yazı bannerı + canlı ilerleme (palet: #08D9D6 turkuaz / #FF2E63 pembe / #EAEAEA gri / #252A34 koyu)
 # ---------------------------------------------------------------------------
-{ "$SPEEDTEST_BIN" $ST $SERVER_ARG -f jsonl --progress=yes 2>&1; echo "{\"type\":\"hiztesti_rc\",\"rc\":$?}"; } | ucode -e '
+{ "$SPEEDTEST_BIN" $ST $SERVER_ARG -f jsonl --progress=yes 2>&1; echo "{\"type\":\"hiztesti_rc\",\"rc\":$?}"; } | ucode -e "$TR_UC"'
 	import { stdin } from "fs";
 	let BANNER = [
 		"  \x1b[1;38;2;8;217;214m  ___                __        __    _\x1b[0m",
@@ -339,7 +396,7 @@ fi
 	};
 
 	let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-	let tick = 0, res = null, err = null, rc = 0, line, cur = null, last = null;
+	let tick = 0, res = null, err = null, raw = null, rc = 0, line, cur = null, last = null;
 
 	// Eski sürüm çubuğu (█ dolu · ▓ uç · ░ boş), dolu kısım renk geçişli, uç yanıp söner
 	function bar(pct, ph, head) {
@@ -379,7 +436,7 @@ fi
 
 	while ((line = stdin.read("line")) != null) {
 		line = trim(line);
-		if (substr(line, 0, 1) != "{") continue;
+		if (substr(line, 0, 1) != "{") { if (length(line)) raw = line; continue; }
 		let d; try { d = json(line); } catch (e) { continue; }
 
 		if (d.type == "testStart") {
@@ -403,7 +460,9 @@ fi
 
 	if (!res) {
 		printf("\r\x1b[2K\x1b[?25h");
-		warn(sprintf("\n  \x1b[1;38;2;255;46;99m✖ HATA:%s %s%s%s\n\n", RST, OW, err || "Test tamamlanamadı (speedtest çıkış kodu " + rc + ")", RST));
+		let E = hz_err(err || raw, rc, "Test tamamlanamadı");
+		warn(sprintf("\n  \x1b[1;38;2;255;46;99m✖ HATA:%s %s%s%s\n", RST, OW, E.text, RST));
+		warn(sprintf("  %sOokla çıkış kodu %d%s%s\n\n", GR, rc, E.detail ? " · " + E.detail : "", RST));
 		exit(1);
 	}
 

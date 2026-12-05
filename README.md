@@ -110,6 +110,31 @@ Hata (panel yine ayrıştırabilir):
 | `3` | Başka bir test sürüyor |
 | `4` | Ookla ikilisi yok, indirilemedi ya da çip desteklenmiyor |
 
+Test başarısız olunca (`1`) hata mesajı Türkçe açıklanır, altında Ookla'nın kendi çıkış kodu ve mesajı yazar. JSON'da `error` Türkçe açıklama, `detail` Ookla'nın orijinal mesajı, `exit_code` Ookla'nın çıkış kodudur:
+
+```json
+{ "ok": false, "error": "Test limiti aşıldı: aynı dış IP’den (ya da CGNAT havuzundan) kısa sürede çok fazla test ya da sunucu listesi isteği. Bir süre bekleyip tekrar deneyin", "detail": null, "exit_code": 173, "code": 1 }
+```
+
+### Ookla çıkış kodları
+
+Ookla'nın kılavuzu yalnız "başarıda 0, hatada sıfırdan farklı" der, değerleri tek tek açıklamaz. Aşağıdakiler gerçek cihazda gözlenen kodlar ve işletim sisteminin `128 + sinyal numarası` kuralıdır.
+
+| Kod | Anlamı |
+| :---: | :--- |
+| `0` | Başarılı |
+| `1` | Genel çalışma hatası: internet bağlantısı, DNS, sunucu yanıtı, geçersiz sunucu ID'si ya da lisans onayı |
+| `2` | Hatalı komut satırı parametresi ya da eksik argüman |
+| `130` | Test kullanıcı tarafından kesildi (Ctrl+C, SIGINT) |
+| `132` | Geçersiz işlemci komutu: ikili bu cihazın işlemcisiyle uyumsuz (SIGILL) |
+| `134` | Program kendini zorla sonlandırdı: yetersiz RAM ya da çalışma zamanı hatası (SIGABRT) |
+| `137` | İşletim sistemi süreci zorla sonlandırdı, çoğunlukla bellek yetmedi (SIGKILL) |
+| `139` | Bellek erişim hatası: bozuk inmiş dosya ya da uyumsuz kütüphane (SIGSEGV) |
+| `143` | Süreç sonlandırıldı: kill komutu ya da yeniden başlatma (SIGTERM) |
+| `173` | Test limiti aşıldı: aynı dış IP'den (ya da CGNAT havuzundan) kısa sürede çok fazla test ya da sunucu listesi isteği |
+
+Ookla bir hata mesajı da verirse (ör. `Network is unreachable`, `Failed to resolve host`, `NoServers`) açıklama mesajdan çıkarılır; bu, koddan daha ayrıntılıdır.
+
 ---
 
 ## Kaldırma

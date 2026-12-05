@@ -27,7 +27,7 @@ import tarfile
 import tempfile
 import urllib.request
 
-HIZTESTI_VERSION = "2.1.0"
+HIZTESTI_VERSION = "2.1.1"
 CONF = "/etc/hiztesti.conf"
 LIB_DIR = "/usr/local/lib/hiztesti"
 LOCK_DIR = os.path.join(tempfile.gettempdir(), "hiztesti.lock")
@@ -237,17 +237,91 @@ def run_speedtest(extra):
     if SERVER_ID and "-L" not in extra:
         cmd.append("--server-id=" + SERVER_ID)
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p.raw_line = None
 
     def lines():
         for raw in p.stdout:
             ln = raw.decode("utf-8", "replace").strip()
             if not ln.startswith("{"):
+                if ln:
+                    p.raw_line = ln
                 continue
             try:
                 yield json.loads(ln)
             except ValueError:
                 continue
     return lines(), p
+
+
+# Ookla hata mesajlarının Türkçe açıklaması. Ookla çıkış kodlarının anlamını
+# belgelemiyor; bu yüzden mesaj metnine bakılır. 128+N: "N sinyaliyle sonlandı".
+HZ_TR = [
+    (r"Network is unreachable", "Ağa ulaşılamıyor: internet bağlantısı yok"),
+    (r"No route to host", "Hedefe yol yok: yönlendirme ya da ağ sorunu"),
+    (r"Couldn.t connect to server", "Sunucuya bağlanılamadı"),
+    (r"Connection refused", "Bağlantı reddedildi"),
+    (r"Connection reset", "Bağlantı karşı taraftan kesildi"),
+    (r"Could not retrieve or read configuration|ConfigurationError", "Ookla yapılandırması alınamadı (speedtest.net sunucularına ulaşılamıyor)"),
+    (r"Failed to resolve host|Host resolve failed|Could not resolve", "Alan adı çözümlenemedi: DNS sorunu"),
+    (r"Exec format error", "Program bu işlemciyle uyumsuz (yanlış mimari)"),
+    (r"Illegal instruction", "İşlemci bu programı çalıştıramıyor (uyumsuz komut seti)"),
+    (r"Segmentation fault", "Program çöktü (bellek erişim hatası)"),
+    (r"Latency test failed", "Gecikme (ping) testi başarısız"),
+    (r"Download test failed", "İndirme testi başarısız"),
+    (r"Upload test failed", "Yükleme testi başarısız"),
+    (r"Cannot open socket", "Bağlantı (soket) açılamadı"),
+    (r"Operation now in progress", "bağlantı zamanında kurulamadı"),
+    (r"Timeout|timed out", "Zaman aşımı"),
+    (r"Failed to find a working test server|NoServers|No servers", "Çalışan test sunucusu bulunamadı"),
+    (r"Server ID|server-id|Invalid server", "Seçilen sunucu kullanılamıyor (başka bir ID deneyin: hiztesti --list)"),
+    (r"Limit reached|Too many requests|rate limit", "Çok fazla istek: bir süre sonra tekrar deneyin"),
+    (r"Permission denied", "İzin reddedildi"),
+    (r"No space left", "Diskte yer yok"),
+    (r"License|GDPR", "Ookla lisans onayı gerekli"),
+]
+# Ookla çıkış kodları. Ookla'nın kılavuzu yalnız "0 başarılı, hata olursa sıfırdan farklı"
+# der; aşağıdaki değerler gerçek cihazda gözlenen ve 128+sinyal kuralından gelenlerdir.
+HZ_SIG = {
+    1: "Genel çalışma hatası: internet bağlantısı, DNS, sunucu yanıtı, geçersiz sunucu ID’si ya da lisans onayı",
+    2: "Hatalı komut satırı parametresi ya da eksik argüman",
+    130: "Test kullanıcı tarafından kesildi (Ctrl+C, SIGINT)",
+    132: "Geçersiz işlemci komutu: ikili bu cihazın işlemcisiyle uyumsuz (SIGILL)",
+    134: "Program kendini zorla sonlandırdı: yetersiz RAM ya da çalışma zamanı hatası (SIGABRT)",
+    137: "İşletim sistemi süreci zorla sonlandırdı, çoğunlukla bellek yetmedi (SIGKILL)",
+    139: "Bellek erişim hatası: bozuk inmiş dosya ya da uyumsuz kütüphane (SIGSEGV)",
+    143: "Süreç sonlandırıldı: kill komutu ya da yeniden başlatma (SIGTERM)",
+    173: "Test limiti aşıldı: aynı dış IP’den (ya da CGNAT havuzundan) kısa sürede çok fazla test ya da sunucu listesi isteği. Bir süre bekleyip tekrar deneyin",
+}
+
+
+def hz_err(msg, rc, fallback):
+    """(Türkçe açıklama, Ookla mesajı ya da None)"""
+    import re
+    m = msg or ""
+    out = []
+    for pat, tr in HZ_TR:
+        if m and re.search(pat, m, re.I) and tr not in out:
+            out.append(tr)
+    if rc == 173:
+        text = HZ_SIG[173]
+    elif out:
+        text = "; ".join(out)
+    else:
+        text = HZ_SIG.get(rc, fallback)
+    return text, (m or None)
+
+
+def fail_test(rc, msg, fallback):
+    text, detail = hz_err(msg, rc, fallback)
+    if MODE == "json":
+        print(json.dumps({"ok": False, "error": text, "detail": detail, "exit_code": rc, "code": 1},
+                         ensure_ascii=False, separators=(",", ":")))
+    else:
+        sys.stdout.write("\r\x1b[2K\x1b[?25h")
+        sys.stdout.flush()
+        sys.stderr.write("\n  %s✖ HATA:%s %s%s%s\n" % (PINK, RST, OW, text, RST))
+        sys.stderr.write("  %sOokla çıkış kodu %d%s%s\n\n" % (GR, rc, (" · " + detail) if detail else "", RST))
+    sys.exit(1)
 
 
 def mbps(b):
@@ -285,13 +359,9 @@ if ACTION == "list":
             servers = d.get("servers")
         elif d.get("type") == "log" and d.get("level") == "error":
             err = d.get("message")
-    p.wait()
+    rc = p.wait()
     if not servers:
-        if MODE == "json":
-            print(json.dumps({"ok": False, "error": err or "Sunucu listesi alınamadı", "code": 1}, ensure_ascii=False, separators=(",", ":")))
-        else:
-            sys.stderr.write("%s✖ HATA:%s %s\n" % (PINK, RST, err or "Sunucu listesi alınamadı"))
-        sys.exit(1)
+        fail_test(rc, err or p.raw_line, "Sunucu listesi alınamadı")
     if MODE == "json":
         out = [{k: s.get(k) for k in ("id", "name", "location", "country", "host")} for s in servers]
         print(json.dumps({"ok": True, "servers": out}, ensure_ascii=False, separators=(",", ":")))
@@ -336,9 +406,7 @@ try:
                 err = d.get("message")
         rc = p.wait()
         if not res or not res.get("download") or not res.get("upload"):
-            print(json.dumps({"ok": False, "error": err or "Test tamamlanamadı (speedtest çıkış kodu %d)" % rc,
-                              "code": 1}, ensure_ascii=False, separators=(",", ":")))
-            sys.exit(1)
+            fail_test(rc, err or p.raw_line, "Test tamamlanamadı")
         srv = res.get("server") or {}
         print(json.dumps({
             "ok": True,
@@ -435,10 +503,7 @@ try:
     rc = p.wait()
 
     if not res:
-        w("\r\x1b[2K\x1b[?25h")
-        sys.stdout.flush()
-        sys.stderr.write("\n  %s✖ HATA:%s %s%s%s\n\n" % (PINK, RST, OW, err or "Test tamamlanamadı (speedtest çıkış kodu %d)" % rc, RST))
-        sys.exit(1)
+        fail_test(rc, err or p.raw_line, "Test tamamlanamadı")
 
     dl = res["download"]["bandwidth"] * 8 / 1000000.0
     ul = res["upload"]["bandwidth"] * 8 / 1000000.0
