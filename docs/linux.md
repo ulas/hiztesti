@@ -18,6 +18,7 @@ Kurulum betiği dağıtımı `/etc/os-release` içindeki `ID` / `ID_LIKE` değer
 | Red Hat | `fedora`, `rhel`, `centos`, `rocky`, `almalinux`, `ol`, `amzn` | `dnf` (yoksa `yum`) | `python3`, `ca-certificates`, `curl` |
 | Alpine | `alpine`, `postmarketos` | `apk` | `python3`, `ca-certificates`, `curl` |
 | Arch | `arch`, `manjaro`, `endeavouros`, `garuda`, `artix`, `cachyos` | `pacman` | `python`, `ca-certificates`, `curl` |
+| Gentoo | `gentoo`, `funtoo`, `calculate` | `emerge` | `dev-lang/python`, `app-misc/ca-certificates`, `net-misc/curl` |
 
 Alpine de `apk` kullanır; OpenWrt 25.12 ile karışmaması için OpenWrt, `/etc/openwrt_release` dosyasından ayrıca tanınır.
 
@@ -50,7 +51,7 @@ curl -fsSL https://raw.githubusercontent.com/ulas/hiztesti/main/install-linux.sh
 Betik sırasıyla:
 
 0. **Sistemi ve çipi tanır:** dağıtım adı, `uname -m` ve indirilecek Ookla ikilisi. Çip desteklenmiyorsa burada durur.
-1. Paket yöneticisini seçer (`apt` / `dnf` / `yum` / `apk` / `pacman`).
+1. Paket yöneticisini seçer (`apt` / `dnf` / `yum` / `apk` / `pacman` / `emerge`).
 2. `python3`, `ca-certificates` ve `curl`'den **eksik olanları** kurar; `wget` varsa `curl` istenmez. Ardından Python sürümünün 3.6 veya üstü olduğunu denetler.
 3. `/usr/local/bin/hiztesti` komutunu yerleştirir.
 4. `hiztesti --setup` ile Ookla ikilisini `/usr/local/lib/hiztesti/speedtest` yoluna indirir.
