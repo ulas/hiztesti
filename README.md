@@ -16,7 +16,7 @@ Kurulum betiği sistemi kendisi tanır: OpenWrt'de `install-openwrt.sh`, diğer 
 wget -qO- https://raw.githubusercontent.com/ulas/hiztesti/main/install.sh | sh
 ```
 
-**Linux** (Debian, Ubuntu, Raspberry Pi OS, Fedora, RHEL, Alpine, Arch…):
+**Linux** (Debian, Ubuntu, Raspberry Pi OS, Fedora, RHEL, Alpine, Arch, Gentoo…):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ulas/hiztesti/main/install.sh | sudo sh
@@ -27,7 +27,7 @@ Ayrıntılar platform belgelerinde:
 | Belge | İçerik |
 | :--- | :--- |
 | [**OpenWrt**](docs/openwrt.md) | `apk`/`opkg`, çip tanıma, düşük flash (RAM) modu, panel kullanımı, sorun giderme |
-| [**Linux**](docs/linux.md) | Dağıtım tanıma (`apt`/`dnf`/`apk`/`pacman`), dosya yerleşimi, root'suz kullanım, cron/systemd örnekleri, sorun giderme |
+| [**Linux**](docs/linux.md) | Dağıtım tanıma (`apt`/`dnf`/`apk`/`pacman`/`emerge`), dosya yerleşimi, root'suz kullanım, cron/systemd örnekleri, sorun giderme |
 
 ---
 
@@ -37,7 +37,7 @@ Ayrıntılar platform belgelerinde:
 | :--- | :--- | :--- |
 | **Komut** | `/usr/bin/hiztesti` (POSIX sh + `ucode`) | `/usr/local/bin/hiztesti` (`python3` ≥ 3.6) |
 | **Ookla ikilisi** | `/usr/bin/speedtest` ya da RAM'de `/tmp/hiztesti/speedtest` | `/usr/local/lib/hiztesti/speedtest` |
-| **Paket yöneticisi** | `apk` (25.12+), `opkg` (24.10 ve öncesi) | `apt`, `dnf`/`yum`, `apk`, `pacman` |
+| **Paket yöneticisi** | `apk` (25.12+), `opkg` (24.10 ve öncesi) | `apt`, `dnf`/`yum`, `apk`, `pacman`, `emerge` |
 | **Kurulan bağımlılıklar** | `curl`, `ca-bundle`, `ucode` (yalnız eksikse) | `python3`, `ca-certificates`, `curl` (yalnız eksikse) |
 | **Ekran başlığı** | `OpenWrt` | `Linux` |
 
