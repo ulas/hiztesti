@@ -9,6 +9,7 @@
 # Dağıtım /etc/os-release'ten tanınır:
 #   Debian / Ubuntu / Raspberry Pi OS → apt     Fedora / RHEL / Rocky / Alma → dnf (yum)
 #   Alpine → apk                                 Arch / Manjaro / EndeavourOS → pacman
+#   Gentoo / Funtoo / Calculate → emerge
 # Yalnız eksik paketler (python3, ca-certificates, curl) kurulur.
 # İşlemci mimarisi uname -m ve /proc/cpuinfo'dan okunur; Ookla'nın ikili
 # yayınlamadığı çiplerde hiçbir paket kurulmadan çıkılır.
@@ -78,11 +79,12 @@ for id in $ID $ID_LIKE; do
 		fedora|rhel|centos|rocky|almalinux|ol|amzn) PM=dnf ;;
 		alpine|postmarketos) PM=apk ;;
 		arch|manjaro|endeavouros|garuda|artix|cachyos) PM=pacman ;;
+		gentoo|funtoo|calculate) PM=emerge ;;
 	esac
 	[ -n "$PM" ] && break
 done
 if [ -z "$PM" ]; then
-	for c in apt-get dnf yum apk pacman; do
+	for c in apt-get dnf yum apk pacman emerge; do
 		command -v "$c" >/dev/null 2>&1 || continue
 		case "$c" in apt-get) PM=apt ;; yum) PM=dnf ;; *) PM=$c ;; esac
 		break
@@ -106,6 +108,7 @@ command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || MISSING="$
 if [ -n "$MISSING" ]; then
 	PKGS=$MISSING
 	[ "$PM" = pacman ] && PKGS=$(echo "$MISSING" | sed 's/python3/python/')
+	[ "$PM" = emerge ] && PKGS=$(echo "$MISSING" | sed 's/python3/dev-lang\/python/; s/ca-certificates/app-misc\/ca-certificates/; s/curl/net-misc\/curl/')
 	step 2/4 "Paketler kuruluyor:$PKGS"
 	case "$PM" in
 		apt)    { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $PKGS; } >/dev/null 2>&1 ;;
@@ -113,6 +116,7 @@ if [ -n "$MISSING" ]; then
 		yum)    yum install -y -q $PKGS >/dev/null 2>&1 ;;
 		apk)    apk add --no-cache $PKGS >/dev/null 2>&1 ;;
 		pacman) pacman -S --needed --noconfirm $PKGS >/dev/null 2>&1 ;;
+		emerge) emerge --noreplace --quiet $PKGS >/dev/null 2>&1 ;;
 		*)      false ;;
 	esac || die "Kurulamadı:$PKGS — elle kurup betiği yeniden çalıştırın"
 else
